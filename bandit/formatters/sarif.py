@@ -187,7 +187,10 @@ def report(manager, fileobj, sev_level, conf_level, lines=-1):
 
     issues = manager.get_issue_list(sev_level=sev_level, conf_level=conf_level)
 
-    add_results(issues, run)
+    if lines == -1:
+        add_results(issues, run)
+    else:
+        add_results(issues, run, lines=lines)
 
     serializedLog = to_json(log)
 
@@ -225,22 +228,22 @@ def add_skipped_file_notifications(skips, invocation):
         invocation.tool_configuration_notifications.append(notification)
 
 
-def add_results(issues, run):
+def add_results(issues, run, lines=3):
     if run.results is None:
         run.results = []
 
     rules = {}
     rule_indices = {}
     for issue in issues:
-        result = create_result(issue, rules, rule_indices)
+        result = create_result(issue, rules, rule_indices, lines=lines)
         run.results.append(result)
 
     if len(rules) > 0:
         run.tool.driver.rules = list(rules.values())
 
 
-def create_result(issue, rules, rule_indices):
-    issue_dict = issue.as_dict()
+def create_result(issue, rules, rule_indices, lines=3):
+    issue_dict = issue.as_dict(max_lines=lines)
 
     rule, rule_index = create_or_find_rule(issue_dict, rules, rule_indices)
 
@@ -285,12 +288,14 @@ def level_from_severity(severity):
 def add_region_and_context_region(
     physical_location, line_range, col_offset, end_col_offset, code
 ):
+    snippet = None
     if code:
         first_line_number, snippet_lines = parse_code(code)
-        snippet_line = snippet_lines[line_range[0] - first_line_number]
-        snippet = om.ArtifactContent(text=snippet_line)
-    else:
-        snippet = None
+        snippet_line_index = line_range[0] - first_line_number
+        if 0 <= snippet_line_index < len(snippet_lines):
+            snippet = om.ArtifactContent(
+                text=snippet_lines[snippet_line_index]
+            )
 
     physical_location.region = om.Region(
         start_line=line_range[0],

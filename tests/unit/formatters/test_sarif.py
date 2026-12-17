@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import collections
+import io
 import json
+import linecache
+import os
 import tempfile
 from unittest import mock
 
@@ -137,3 +140,204 @@ class SarifFormatterTests(testtools.TestCase):
                 self.tmp_fname,
                 physicalLocation["artifactLocation"]["uri"],
             )
+
+    def _run_sarif_report_for_source(
+        self, source, lineno, linerange, lines=None
+    ):
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py", delete=False
+        ) as src_file:
+            src_file.write(source)
+            src_name = src_file.name
+        self.addCleanup(os.unlink, src_name)
+        self.addCleanup(linecache.clearcache)
+        linecache.clearcache()
+
+        conf = config.BanditConfig()
+        mgr = manager.BanditManager(conf, "file")
+        found = issue.Issue(
+            severity=bandit.MEDIUM,
+            cwe=issue.Cwe.MULTIPLE_BINDS,
+            confidence=bandit.MEDIUM,
+            text="Possible binding to all interfaces.",
+            test_id="B104",
+        )
+        found.fname = src_name
+        found.lineno = lineno
+        found.linerange = linerange
+        found.test = self.check_name
+        mgr.results.append(found)
+        mgr.metrics = self.manager.metrics
+
+        out = io.StringIO()
+        out.name = "out.sarif"
+        out.close = lambda: None
+        if lines is None:
+            sarif.report(mgr, out, bandit.LOW, bandit.LOW)
+        else:
+            sarif.report(mgr, out, bandit.LOW, bandit.LOW, lines=lines)
+        return json.loads(out.getvalue())
+
+    def test_report_respects_lines(self):
+        source = (
+            "import socket\n"
+            "\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.bind(('0.0.0.0', 31137))\n"
+            "s.bind(('192.168.0.1', 8080))\n"
+            "s.close()\n"
+        )
+
+        data_one = self._run_sarif_report_for_source(source, 4, [4], lines=1)
+        loc_one = data_one["runs"][0]["results"][0]["locations"][0][
+            "physicalLocation"
+        ]
+        self.assertEqual(4, loc_one["region"]["startLine"])
+        self.assertEqual(4, loc_one["region"]["endLine"])
+        self.assertEqual(
+            "s.bind(('0.0.0.0', 31137))\n",
+            loc_one["region"]["snippet"]["text"],
+        )
+        self.assertEqual(4, loc_one["contextRegion"]["startLine"])
+        self.assertEqual(4, loc_one["contextRegion"]["endLine"])
+        self.assertEqual(
+            "s.bind(('0.0.0.0', 31137))\n",
+            loc_one["contextRegion"]["snippet"]["text"],
+        )
+
+        data_five = self._run_sarif_report_for_source(source, 4, [4], lines=5)
+        loc_five = data_five["runs"][0]["results"][0]["locations"][0][
+            "physicalLocation"
+        ]
+        self.assertEqual(2, loc_five["contextRegion"]["startLine"])
+        self.assertEqual(6, loc_five["contextRegion"]["endLine"])
+        self.assertEqual(
+            "\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.bind(('0.0.0.0', 31137))\n"
+            "s.bind(('192.168.0.1', 8080))\n"
+            "s.close()\n",
+            loc_five["contextRegion"]["snippet"]["text"],
+        )
+
+    def test_report_respects_lines_multiline_issue(self):
+        source = (
+            "import socket\n"
+            "\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.bind(\n"
+            "    ('0.0.0.0', 31137)\n"
+            ")\n"
+            "s.close()\n"
+        )
+
+        data = self._run_sarif_report_for_source(source, 4, [4, 5, 6], lines=1)
+        loc = data["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+        self.assertEqual(4, loc["region"]["startLine"])
+        self.assertEqual(4, loc["contextRegion"]["startLine"])
+        self.assertEqual(6, loc["contextRegion"]["endLine"])
+        self.assertEqual(
+            "s.bind(\n    ('0.0.0.0', 31137)\n)\n",
+            loc["contextRegion"]["snippet"]["text"],
+        )
+
+        data_five = self._run_sarif_report_for_source(
+            source, 4, [4, 5, 6], lines=5
+        )
+        loc_five = data_five["runs"][0]["results"][0]["locations"][0][
+            "physicalLocation"
+        ]
+        self.assertEqual(2, loc_five["contextRegion"]["startLine"])
+        self.assertEqual(7, loc_five["contextRegion"]["endLine"])
+
+    def test_report_default_lines_and_clamped_zero(self):
+        source = (
+            "import socket\n"
+            "\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.bind(('0.0.0.0', 31137))\n"
+            "s.bind(('192.168.0.1', 8080))\n"
+            "s.close()\n"
+        )
+
+        data_default = self._run_sarif_report_for_source(source, 4, [4])
+        loc_default = data_default["runs"][0]["results"][0]["locations"][0][
+            "physicalLocation"
+        ]
+        self.assertEqual(3, loc_default["contextRegion"]["startLine"])
+        self.assertEqual(5, loc_default["contextRegion"]["endLine"])
+
+        data_zero = self._run_sarif_report_for_source(source, 4, [4], lines=0)
+        loc_zero = data_zero["runs"][0]["results"][0]["locations"][0][
+            "physicalLocation"
+        ]
+        self.assertEqual(4, loc_zero["contextRegion"]["startLine"])
+        self.assertEqual(4, loc_zero["contextRegion"]["endLine"])
+
+    def test_report_multiline_lineno_after_range_start(self):
+        source = (
+            "import requests\n"
+            "requests.get(\n"
+            "    'https://example.com',\n"
+            "    verify=False,\n"
+            ")\n"
+        )
+
+        data_one = self._run_sarif_report_for_source(
+            source, 4, [2, 3, 4], lines=1
+        )
+        loc_one = data_one["runs"][0]["results"][0]["locations"][0][
+            "physicalLocation"
+        ]
+        self.assertEqual(2, loc_one["region"]["startLine"])
+        self.assertNotIn("snippet", loc_one["region"])
+        self.assertEqual(4, loc_one["contextRegion"]["startLine"])
+        self.assertEqual(5, loc_one["contextRegion"]["endLine"])
+
+        data_five = self._run_sarif_report_for_source(
+            source, 4, [2, 3, 4], lines=5
+        )
+        loc_five = data_five["runs"][0]["results"][0]["locations"][0][
+            "physicalLocation"
+        ]
+        self.assertEqual(2, loc_five["region"]["startLine"])
+        self.assertEqual(
+            "requests.get(\n", loc_five["region"]["snippet"]["text"]
+        )
+        self.assertEqual(2, loc_five["contextRegion"]["startLine"])
+        self.assertEqual(5, loc_five["contextRegion"]["endLine"])
+
+    def test_create_result_defaults_to_three_lines(self):
+        source = (
+            "import socket\n"
+            "\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.bind(('0.0.0.0', 31137))\n"
+            "s.bind(('192.168.0.1', 8080))\n"
+            "s.close()\n"
+        )
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py", delete=False
+        ) as src_file:
+            src_file.write(source)
+            src_name = src_file.name
+        self.addCleanup(os.unlink, src_name)
+        self.addCleanup(linecache.clearcache)
+        linecache.clearcache()
+
+        found = issue.Issue(
+            severity=bandit.MEDIUM,
+            cwe=issue.Cwe.MULTIPLE_BINDS,
+            confidence=bandit.MEDIUM,
+            text="Possible binding to all interfaces.",
+            test_id="B104",
+        )
+        found.fname = src_name
+        found.lineno = 4
+        found.linerange = [4]
+        found.test = self.check_name
+
+        result = sarif.create_result(found, {}, {})
+        loc = result.locations[0].physical_location
+        self.assertEqual(3, loc.context_region.start_line)
+        self.assertEqual(5, loc.context_region.end_line)
